@@ -404,8 +404,14 @@ elif active_module in ["🚪 Openings & Lintels", "🚪 Opening Detection"]:
 
             op_config_stored = st.session_state.get("op_config")
             if op_config_stored and st.session_state.get("pipeline_run"):
+                # Preview uses current UI config, not stale detection-time values
                 split_z_preview = max(
-                    (op.z_void_top_mm + op.lintel_thickness_mm for op in openings),
+                    (
+                        (op_config.door_head_height_mm if op.opening_type.value == "door"
+                         else op_config.window_head_height_mm)
+                        + op_config.lintel_thickness_mm
+                        for op in openings
+                    ),
                     default=0.0,
                 )
                 st.caption(
@@ -416,6 +422,33 @@ elif active_module in ["🚪 Openings & Lintels", "🚪 Opening Detection"]:
                 if st.button("⚙️ Generate 2-File G-code", type="primary", use_container_width=True):
                     with st.spinner("Generating split G-code…"):
                         try:
+                            # ── Sync current UI config to stored openings ────────────────
+                            # Openings were created at detection time and may carry stale
+                            # lintel_thickness / head-height values from the sliders at that
+                            # moment.  Update them now so split_z matches what the user sees.
+                            for op in openings:
+                                op.lintel_thickness_mm = op_config.lintel_thickness_mm
+                                op.lintel_type         = op_config.lintel_type
+                                op.pause_for_lintel    = op_config.pause_for_lintel
+                                if op.opening_type.value == "door":
+                                    op.z_void_top_mm    = op_config.door_head_height_mm
+                                    op.z_void_bottom_mm = 0.0
+                                else:  # window
+                                    op.z_void_bottom_mm = op_config.window_sill_height_mm
+                                    op.z_void_top_mm    = op_config.window_head_height_mm
+                            # ────────────────────────────────────────────────────────────
+                            split_z_actual = max(
+                                (op.z_void_top_mm + op.lintel_thickness_mm for op in openings),
+                                default=0.0,
+                            )
+                            _layers = getattr(st.session_state.get("stage3"), "layers", [])
+                            wall_h = _layers[-1].z_mm if _layers else float("inf")
+                            if split_z_actual >= wall_h - 1.0:
+                                st.warning(
+                                    f"⚠️ split\_z ({split_z_actual:.0f} mm) ≥ wall height "
+                                    f"({wall_h:.0f} mm). File 2 will be empty — "
+                                    "reduce Lintel Thickness or Head Height."
+                                )
                             gf1, gf2 = synthesise_gcode_with_openings(
                                 st.session_state.stage3,
                                 M4Params(bead_width_mm=bead_w, print_speed_mm_s=speed),
