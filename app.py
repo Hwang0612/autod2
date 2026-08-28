@@ -195,8 +195,15 @@ if run_clicked or not st.session_state.pipeline_run:
                 tmp.write(pdf_file.read())
                 pdf_path = tmp.name
             stage1 = parse_pdf(pdf_path, M1Params(drawing_scale=scale, wall_layer_pattern=wall_regex))
+            # Only reset opening detection when the uploaded PDF filename changes
+            # (same file re-processed should keep the detected openings in the 3D view)
+            new_pdf_name = getattr(pdf_file, "name", None)
+            if st.session_state.get("_last_pdf_name") != new_pdf_name:
+                st.session_state.openings_detected = False
+                st.session_state.gcode_file1 = None
+                st.session_state.gcode_file2 = None
+                st.session_state["_last_pdf_name"] = new_pdf_name
             st.session_state.pdf_path_for_openings = pdf_path
-            st.session_state.openings_detected = False
         else:
             if run_clicked:
                 st.warning("⚠️ Please upload a vector PDF floor plan first!")
@@ -383,7 +390,13 @@ elif active_module in ["🚪 Openings & Lintels", "🚪 Opening Detection"]:
             openings = st.session_state.openings
             st.markdown(f"#### 📋 Detected Openings ({len(openings)})")
             for op in openings:
-                st.write(f"- **{op.opening_id}**: {op.opening_type.value.title()} (Width: {op.width_mm:.0f} mm)")
+                z_resume = op.z_void_top_mm + op.lintel_thickness_mm
+                st.write(
+                    f"- **{op.opening_id}**: {op.opening_type.value.title()} "
+                    f"| Width: {op.width_mm:.0f} mm "
+                    f"| Void Z: {op.z_void_bottom_mm:.0f}–{op.z_void_top_mm:.0f} mm "
+                    f"| Lintel top (split_z): **{z_resume:.0f} mm**"
+                )
 
             # ── Split G-code generation ───────────────────────────
             st.divider()
