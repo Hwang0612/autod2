@@ -388,6 +388,21 @@ elif active_module in ["🚪 Openings & Lintels", "🚪 Opening Detection"]:
 
         if st.session_state.get("openings_detected"):
             openings = st.session_state.openings
+            # ── Sync current UI config to stored openings every render ─────
+            # Keeps 3D viewer, opening list z_resume, split_z_preview, and
+            # generate button all consistent with the current sliders.
+            for _op in openings:
+                if not getattr(_op, "is_user_overridden", False):
+                    _op.lintel_thickness_mm = op_config.lintel_thickness_mm
+                    _op.lintel_type         = op_config.lintel_type
+                    _op.pause_for_lintel    = op_config.pause_for_lintel
+                    if _op.opening_type.value == "door":
+                        _op.z_void_top_mm    = op_config.door_head_height_mm
+                        _op.z_void_bottom_mm = 0.0
+                    else:  # window
+                        _op.z_void_bottom_mm = op_config.window_sill_height_mm
+                        _op.z_void_top_mm    = op_config.window_head_height_mm
+            # ──────────────────────────────────────────────────────────────
             st.markdown(f"#### 📋 Detected Openings ({len(openings)})")
             for op in openings:
                 z_resume = op.z_void_top_mm + op.lintel_thickness_mm
