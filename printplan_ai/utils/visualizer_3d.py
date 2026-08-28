@@ -1,0 +1,721 @@
+"""PrintPlan AI — WebGL Interactive 3D Visualizer & Material Estimator."""
+
+from __future__ import annotations
+import json
+import math
+from typing import Literal, List, Optional
+
+import numpy as np
+import plotly.graph_objects as go
+import plotly.express as px
+import streamlit.components.v1 as components
+
+from printplan_ai.models import Stage3Output, Layer, Trace
+
+
+# ---------------------------------------------------------------------------
+# Opening-aware segment filtering
+# ---------------------------------------------------------------------------
+
+def _point_in_opening_xy(px: float, py: float, opening) -> bool:
+    """
+    Check whether a world-mm point (px, py) lies within the XY footprint
+    of an opening.  Uses cx_world_mm / cy_world_mm stored by opening_detection
+    v3.0 — these are in the same coordinate system as the toolpath segments.
+    """
+    half_w  = opening.width_mm / 2.0 + 50.0   # tolerance 50 mm
+    perp    = 300.0 / 2.0 + 50.0              # assume 300 mm wall thickness + tolerance
+
+    if opening.wall_direction == "horizontal":
+        # Opening spans along X; wall runs along X, normal is Y
+        in_x = abs(px - opening.cx_world_mm) <= half_w
+        in_y = abs(py - opening.cy_world_mm) <= perp
+    else:
+        # Opening spans along Y; wall runs along Y, normal is X
+        in_x = abs(px - opening.cx_world_mm) <= perp
+        in_y = abs(py - opening.cy_world_mm) <= half_w
+
+    return in_x and in_y
+
+
+def _segment_suppressed_at_z(
+    pts: list,
+    z_mm: float,
+    openings: list,
+    scale_pts_to_mm: float = 1.0,   # kept for API compat, no longer used
+) -> bool:
+    """
+    Return True if the midpoint of a segment falls within any opening's
+    XY footprint AND z_mm is inside its void Z range.
+    """
+    if not openings:
+        return False
+    n = len(pts)
+    mid_x = sum(p[0] for p in pts) / n
+    mid_y = sum(p[1] for p in pts) / n
+    for op in openings:
+        z_suppress_top = op.z_void_top_mm + op.lintel_thickness_mm
+        if op.z_void_bottom_mm <= z_mm < z_suppress_top:
+            if _point_in_opening_xy(mid_x, mid_y, op):
+                return True
+    return False
+
+
+def filter_segments_for_openings(
+    js_segments: list,
+    openings: list,
+    scale_pts_to_mm: float = 1.0,   # kept for API compat
+) -> list:
+    """
+    Remove print segments whose midpoint lies inside an opening void zone.
+    Travel moves are never filtered.
+    """
+    if not openings:
+        return js_segments
+    filtered = []
+    for seg in js_segments:
+        if not seg["is_print"]:
+            filtered.append(seg)
+            continue
+        if _segment_suppressed_at_z(seg["pts"], seg["z"], openings):
+            continue
+        filtered.append(seg)
+    return filtered
+
+
+# ---------------------------------------------------------------------------
+# 3D WebGL renderer
+# ---------------------------------------------------------------------------
+
+def build_3d_toolpath_webgl(
+    stage3,
+    color_mode: str = "Concrete Material Grey",
+    render_mode: str = "Extruded Concrete Beads",
+    show_travel: bool = True,
+    layer_range=None,
+    bead_width_mm: float = 40.0,
+    layer_height_mm: float = 20.0,
+    height_px: int = 680,
+    openings: Optional[list] = None,
+    drawing_scale: int = 100,
+    highlight_target: Optional[str] = None,
+) -> None:
+    layers = stage3.layers
+    if not layers:
+        components.html("<p style='color:#f87171'>No layers to render.</p>", height=80)
+        return
+
+    start_layer = 0
+    end_layer = len(layers) - 1
+    if layer_range is not None:
+        start_layer = max(0, min(layer_range[0], end_layer))
+        end_layer   = max(start_layer, min(layer_range[1], end_layer))
+
+    selected_layers = layers[start_layer : end_layer + 1]
+
+    VIRIDIS_HEX = [
+        "#440154","#482878","#3e4989","#31688e","#26828e",
+        "#1f9e89","#35b779","#6ece58","#b5de2b","#fde725",
+        "#f0f921","#f89540","#e16462","#b12a90","#6a00a8",
+        "#0d0887","#41049d","#6a00a8","#b12a90","#e16462",
+    ]
+    TRAIL_PALETTE = [
+        "#f43f5e","#38bdf8","#a3e635","#f59e0b","#a855f7",
+        "#ec4899","#14b8a6","#fb923c","#818cf8","#34d399",
+    ]
+    n_layers = len(layers)
+    js_segments = []
+
+    for layer in selected_layers:
+        z = layer.z_mm
+        layer_norm = layer.index / max(1, n_layers - 1)
+        vi = int(layer_norm * (len(VIRIDIS_HEX) - 1))
+        layer_color = VIRIDIS_HEX[vi]
+        for tr in layer.traces:
+            pts = tr.points
+            if len(pts) < 2:
+                continue
+            is_print = tr.kind == "print"
+            if not is_print and not show_travel:
+                continue
+            if is_print:
+                if color_mode == "Layer Stack":
+                    color = layer_color
+                elif color_mode == "Trail ID":
+                    tid = tr.trail_id if tr.trail_id is not None else 0
+                    color = TRAIL_PALETTE[tid % len(TRAIL_PALETTE)]
+                elif color_mode == "Print vs Travel":
+                    color = "#0284c7"
+                else:
+                    # Concrete Material Grey (User requested realistic concrete grey, no gradient)
+                    color = "#8b949e"
+            else:
+                color = "#64748b"
+            js_segments.append({
+                "pts":      [[p[0], p[1]] for p in pts],
+                "z":        z,
+                "color":    color,
+                "is_print": is_print,
+                "layer":    layer.index,
+                "trail":    tr.trail_id if tr.trail_id is not None else 0,
+            })
+
+    bbox  = stage3.coordinate_frame.page_bbox_world_mm
+    cx    = (bbox[0] + bbox[2]) / 2.0
+    cy    = (bbox[1] + bbox[3]) / 2.0
+    max_z = layers[-1].z_mm if layers else 400.0
+    span  = max(bbox[2] - bbox[0], bbox[3] - bbox[1], 1.0)
+    # Apply opening void suppression if openings were detected
+    if openings:
+        js_segments = filter_segments_for_openings(js_segments, openings)
+
+    segments_json  = json.dumps(js_segments)
+    wireframe_mode = "true" if render_mode == "Wireframe Toolpath" else "false"
+
+    # --- Lintel blocks & concrete caps above lintel ---
+    LINTEL_COLORS = {
+        "timber": "#92400e", "steel": "#475569",
+        "precast": "#6b7280", "printed": "#1d4ed8",
+    }
+
+    def _wall_centreline_for_opening(op, all_layers):
+        """
+        Return (cx, cy) of the true wall centreline at this opening.
+
+        The 3DCP toolpath follows the PDF wall lines exactly — each bead
+        path IS one PDF wall line.  For a two-bead wall we collect midpoints
+        of parallel bead segments within the opening span and within
+        wall_thickness distance of the known hinge face, so only segments
+        belonging to THIS wall are included.
+
+        (min_perp + max_perp) / 2  =  midpoint of the two PDF wall lines
+                                    =  true wall centreline.
+
+        For a horizontal wall: perp axis = Y
+        For a vertical wall:   perp axis = X
+        """
+        half_w = op.width_mm / 2.0 + 50.0          # along-wall search window
+        wall_t = getattr(op, "wall_thickness_mm", None) or 300.0
+        # Hinge/arc face gives approximate perp position of one wall face.
+        # Accept segments within 1.5 × wall_t of that face to capture both beads
+        # while excluding unrelated parallel walls further away.
+        if op.wall_direction == "horizontal":
+            hinge_perp = op.cy_world_mm
+        else:
+            hinge_perp = op.cx_world_mm
+        perp_tol = wall_t * 1.5
+
+        perp_coords = []
+        for layer in all_layers:
+            if layer.z_mm >= op.z_void_bottom_mm:
+                break
+            for tr in layer.traces:
+                if tr.kind != "print":
+                    continue
+                for i in range(len(tr.points) - 1):
+                    x0, y0 = tr.points[i][0], tr.points[i][1]
+                    x1, y1 = tr.points[i+1][0], tr.points[i+1][1]
+                    dx = abs(x1 - x0)
+                    dy = abs(y1 - y0)
+                    mx = (x0 + x1) / 2
+                    my = (y0 + y1) / 2
+                    if op.wall_direction == "horizontal":
+                        if dx <= dy:          # skip perpendicular/diagonal segments
+                            continue
+                        if abs(mx - op.cx_world_mm) > half_w:
+                            continue          # outside along-wall span
+                        if abs(my - hinge_perp) > perp_tol:
+                            continue          # too far from this wall in Y
+                        perp_coords.append(my)
+                    else:
+                        if dy <= dx:
+                            continue
+                        if abs(my - op.cy_world_mm) > half_w:
+                            continue
+                        if abs(mx - hinge_perp) > perp_tol:
+                            continue
+                        perp_coords.append(mx)
+
+        if not perp_coords:
+            # Fallback: use op.cx/cy directly (may be hinge face but better than nothing)
+            return op.cx_world_mm, op.cy_world_mm
+
+        # Two wall lines → their Y (or X) positions are at min and max of collected coords.
+        # Midpoint = true wall centreline.
+        centre_perp = (min(perp_coords) + max(perp_coords)) / 2.0
+
+        if op.wall_direction == "horizontal":
+            return op.cx_world_mm, centre_perp
+        else:
+            return centre_perp, op.cy_world_mm
+
+    lintel_blocks = []
+    cap_blocks = []
+    if openings:
+        for op in openings:
+            lt = op.lintel_type.value if hasattr(op.lintel_type, "value") else str(op.lintel_type)
+            z_resume = op.z_void_top_mm + op.lintel_thickness_mm
+            wall_t = getattr(op, "wall_thickness_mm", None) or bead_width_mm
+            # Find true wall centreline from toolpath geometry
+            true_cx, true_cy = _wall_centreline_for_opening(op, layers)
+            if lt != "none":
+                lintel_blocks.append({
+                    "cx": true_cx, "cy": true_cy,
+                    "w": op.width_mm, "t": wall_t,
+                    "z0": op.z_void_top_mm, "z1": z_resume,
+                    "dir": op.wall_direction,
+                    "col": LINTEL_COLORS.get(lt, "#92400e"),
+                })
+            if z_resume < max_z:
+                cap_blocks.append({
+                    "cx": true_cx, "cy": true_cy,
+                    "w": op.width_mm, "t": wall_t,
+                    "z0": z_resume, "z1": max_z,
+                    "dir": op.wall_direction,
+                })
+    lintels_json = json.dumps(lintel_blocks)
+    caps_json    = json.dumps(cap_blocks)
+
+    highlight_tag_str = (highlight_target or "").lower()
+    badge_html = ""
+    if highlight_target:
+        badge_html = f"""<div id="ai-badge" style="position:absolute;top:10px;left:12px;background:rgba(255,255,255,0.95);border:1px solid #0284c7;border-radius:8px;padding:6px 12px;color:#0f172a;font-size:12px;font-family:sans-serif;z-index:20;box-shadow:0 2px 10px rgba(0,0,0,0.1);display:flex;align-items:center;gap:6px;"><span style="color:#0284c7;font-weight:bold;">🤖 AI 3D Highlight:</span> <b style="color:#d97706;">{highlight_target.upper()}</b></div>"""
+
+    html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"/>
+<style>
+*{{margin:0;padding:0;box-sizing:border-box;}}
+body{{background:#ffffff;overflow:hidden;}}
+canvas{{display:block;width:100%!important;height:100%!important;}}
+#info{{position:absolute;top:10px;right:12px;color:#475569;font-size:11px;text-align:right;pointer-events:none;line-height:1.6;}}
+#info b{{color:#0284c7;}}
+#loading{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#0284c7;font-size:14px;background:#ffffff;z-index:10;}}
+</style></head><body>
+<div id="loading">Building 3D concrete model...</div>
+{badge_html}
+<canvas id="c"></canvas>
+<div id="info"><b>PrintPlan AI 3D</b><br>Drag=orbit Scroll=zoom RightDrag=pan<br>Layers {start_layer}-{end_layer} | Z={max_z:.0f}mm</div>
+<script type="importmap">{{"imports":{{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {{OrbitControls}} from 'three/addons/controls/OrbitControls.js';
+const SEGS={segments_json};
+const LINTELS={lintels_json};
+const CAPS={caps_json};
+const BW={bead_width_mm},BH={layer_height_mm},WF={wireframe_mode};
+const CX={cx},CY={cy},MZ={max_z},SP={span},SC=1.0/SP;
+const HIGHLIGHT="{highlight_tag_str}";
+const highlightMeshes=[];
+const renderer=new THREE.WebGLRenderer({{canvas:document.getElementById('c'),antialias:true}});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.1;
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0xffffff);
+scene.fog=new THREE.FogExp2(0xf8fafc,0.12);
+const camera=new THREE.PerspectiveCamera(42,innerWidth/innerHeight,0.001,200);
+camera.position.set(1.5,1.2,1.5);
+scene.add(new THREE.AmbientLight(0xffffff,0.65));
+const sun=new THREE.DirectionalLight(0xfff8ee,1.8);
+sun.position.set(2,3,2);sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.near=0.01;sun.shadow.camera.far=20;
+sun.shadow.camera.left=sun.shadow.camera.bottom=-2;
+sun.shadow.camera.right=sun.shadow.camera.top=2;
+sun.shadow.bias=-0.0005;scene.add(sun);
+const rim=new THREE.DirectionalLight(0xbae6fd,0.4);rim.position.set(-2,1,-1);scene.add(rim);
+scene.add(new THREE.HemisphereLight(0xffffff,0xe2e8f0,0.5));
+const gnd=new THREE.Mesh(new THREE.PlaneGeometry(6,6),new THREE.MeshStandardMaterial({{color:0xf1f5f9,roughness:0.95}}));
+gnd.rotation.x=-Math.PI/2;gnd.position.y=-0.002;gnd.receiveShadow=true;scene.add(gnd);
+scene.add(new THREE.GridHelper(3,30,0xcbd5e1,0xe2e8f0));
+function makeShape(){{
+  const s=new THREE.Shape(),hw=(BW*SC)/2,hh=(BH*SC)/2;
+  for(let i=0;i<=8;i++){{const a=(i/8)*Math.PI*2;i===0?s.moveTo(Math.cos(a)*hw,Math.sin(a)*hh):s.lineTo(Math.cos(a)*hw,Math.sin(a)*hh);}}
+  return s;
+}}
+const bead=makeShape(),mats={{}};
+function mat(c,t){{
+  const k=c+(t?'t':'p');
+  if(!mats[k])mats[k]=new THREE.MeshStandardMaterial({{color:new THREE.Color(c),roughness:t?0.9:0.72,metalness:0,wireframe:WF&&!t,transparent:t,opacity:t?0.35:1}});
+  return mats[k];
+}}
+
+async function build(){{
+  for(let si=0;si<SEGS.length;si++){{
+    const seg=SEGS[si];if(seg.pts.length<2)continue;
+    const z=seg.z*SC,travel=!seg.is_print;
+    const p3=seg.pts.map(([x,y])=>new THREE.Vector3((x-CX)*SC,z,-(y-CY)*SC));  // negate Y→Z so 3D north matches PDF orientation
+    if(travel){{
+      const isHL = (HIGHLIGHT === 'travel' || HIGHLIGHT === 'all');
+      const lineMat = new THREE.LineBasicMaterial({{
+        color: isHL ? 0xfbbf24 : 0x475569,
+        opacity: isHL ? 0.95 : 0.3,
+        transparent: true
+      }});
+      scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(p3), lineMat));
+    }}else{{
+      for(let pi=0;pi<p3.length-1;pi++){{
+        const d=p3[pi].distanceTo(p3[pi+1]);if(d<0.0005)continue;
+        try{{
+          const geo=new THREE.ExtrudeGeometry(bead,{{steps:1,extrudePath:new THREE.LineCurve3(p3[pi],p3[pi+1]),bevelEnabled:false}});
+          const m=new THREE.Mesh(geo,mat(seg.color,false));m.castShadow=true;m.receiveShadow=true;scene.add(m);
+        }}catch(e){{}}
+      }}
+    }}
+    if(si%30===0)await new Promise(r=>setTimeout(r,0));
+  }}
+  // --- Lintel blocks (timber/steel/precast) ---
+  function addBox(cx,cy,z0,z1,wMM,tMM,dir,color,opacity,isLintel=false){{
+    const hMM=z1-z0;
+    let geoW,geoD;
+    if(dir==='horizontal'){{geoW=wMM*SC;geoD=tMM*SC;}}
+    else{{geoW=tMM*SC;geoD=wMM*SC;}}
+    const geo=new THREE.BoxGeometry(geoW,(hMM*SC),geoD);
+    const isHL = isLintel && (HIGHLIGHT === 'lintels' || HIGHLIGHT === 'all' || HIGHLIGHT === 'openings');
+    const mat=new THREE.MeshStandardMaterial({{
+      color: new THREE.Color(isHL ? '#f59e0b' : color),
+      roughness: 0.6,
+      metalness: 0.1,
+      transparent: opacity < 1,
+      opacity: opacity,
+      emissive: new THREE.Color(isHL ? '#d97706' : 0x000000),
+      emissiveIntensity: isHL ? 0.8 : 0.0
+    }});
+    const mesh=new THREE.Mesh(geo,mat);
+    if(isHL) highlightMeshes.push(mesh);
+    let px=(cx-CX)*SC, pz=-(cy-CY)*SC;
+    mesh.position.set(px,((z0+hMM/2)*SC),pz);
+    mesh.castShadow=true;mesh.receiveShadow=true;scene.add(mesh);
+    const wfColor = isHL ? 0xfbbf24 : 0x000000;
+    const wf=new THREE.LineSegments(new THREE.EdgesGeometry(geo),new THREE.LineBasicMaterial({{color:wfColor,opacity:isHL ? 0.9 : 0.4,transparent:true}}));
+    wf.position.copy(mesh.position);scene.add(wf);
+  }}
+  for(const lb of LINTELS){{
+    addBox(lb.cx,lb.cy,lb.z0,lb.z1,lb.w,lb.t,lb.dir,lb.col,1.0,true);
+  }}
+  for(const cb of CAPS){{
+    addBox(cb.cx,cb.cy,cb.z0,cb.z1,cb.w,cb.t,cb.dir,'#94a3b8',0.25,false);
+  }}
+  document.getElementById('loading').style.display='none';
+}}
+const ctrl=new OrbitControls(camera,renderer.domElement);
+ctrl.enableDamping=true;ctrl.dampingFactor=0.07;
+ctrl.target.set(0,(MZ*SC)/2,0);ctrl.minDistance=0.05;ctrl.maxDistance=8;ctrl.update();
+const clock = new THREE.Clock();
+(function loop(){{
+  requestAnimationFrame(loop);
+  ctrl.update();
+  const t = clock.getElapsedTime();
+  highlightMeshes.forEach(m => {{
+    if (m.material && m.material.emissiveIntensity !== undefined) {{
+      m.material.emissiveIntensity = 0.4 + 0.4 * Math.sin(t * 5);
+    }}
+  }});
+  renderer.render(scene,camera);
+}})();
+window.addEventListener('resize',()=>{{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);}});
+build();
+</script></body></html>"""
+    components.html(html, height=height_px, scrolling=False)
+
+
+def build_3d_toolpath_fig(
+    stage3: Stage3Output,
+    color_mode: Literal["Layer", "Trail ID", "Print vs Travel"] = "Layer",
+    render_mode: Literal["Extruded Concrete Beads", "Wireframe Toolpath"] = "Extruded Concrete Beads",
+    show_travel: bool = True,
+    layer_range=None,
+    bead_width_mm: float = 40.0,
+) -> go.Figure:
+    fig = go.Figure()
+    layers = stage3.layers
+    if not layers:
+        return fig
+
+    start_layer, end_layer = 0, len(layers) - 1
+    if layer_range is not None:
+        start_layer = max(0, min(layer_range[0], len(layers) - 1))
+        end_layer   = max(start_layer, min(layer_range[1], len(layers) - 1))
+
+    selected_layers = layers[start_layer : end_layer + 1]
+    trail_colors    = px.colors.qualitative.Bold
+    legend_added    = set()
+    line_width      = 12 if render_mode == "Extruded Concrete Beads" else 4
+
+    for layer in selected_layers:
+        z = layer.z_mm
+        for tr in layer.traces:
+            pts = tr.points
+            if len(pts) < 2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            zs = [z] * len(pts)
+
+            if tr.kind == "print":
+                if color_mode == "Layer":
+                    norm_z = layer.index / max(1, len(layers) - 1)
+                    c_idx  = int(norm_z * 255)
+                    color  = px.colors.sequential.Viridis[c_idx % len(px.colors.sequential.Viridis)]
+                    group_name = f"Layer {layer.index} (Z={z:.0f}mm)"
+                elif color_mode == "Trail ID":
+                    trail_id   = tr.trail_id if tr.trail_id is not None else 0
+                    color      = trail_colors[trail_id % len(trail_colors)]
+                    group_name = f"Trail T{trail_id}"
+                else:
+                    color      = "#38bdf8"
+                    group_name = "Extruded Concrete Wall"
+
+                show_in_legend = group_name not in legend_added
+                if show_in_legend:
+                    legend_added.add(group_name)
+
+                fig.add_trace(go.Scatter3d(
+                    x=xs, y=ys, z=zs, mode="lines",
+                    name=group_name,
+                    line=dict(color=color, width=line_width),
+                    hoverinfo="text",
+                    hovertext=[
+                        f"<b>Layer {layer.index}</b> (Z={z:.1f} mm)<br>"
+                        f"Trail: T{tr.trail_id} | Kind: PRINT<br>"
+                        f"Pos: ({x:.1f}, {y:.1f}, {z:.1f}) mm<br>"
+                        f"Trace Length: {tr.length_mm/1000:.2f} m"
+                        for x, y in zip(xs, ys)
+                    ],
+                    showlegend=show_in_legend,
+                ))
+                fig.add_trace(go.Scatter3d(
+                    x=[xs[0]], y=[ys[0]], z=[zs[0]], mode="markers",
+                    marker=dict(size=4, color="#f59e0b", symbol="circle"),
+                    hoverinfo="text",
+                    hovertext=f"Start Trail T{tr.trail_id} (L{layer.index})",
+                    showlegend=False,
+                ))
+            elif tr.kind == "travel" and show_travel:
+                group_name     = "Nozzle Travel Path"
+                show_in_legend = group_name not in legend_added
+                if show_in_legend:
+                    legend_added.add(group_name)
+                fig.add_trace(go.Scatter3d(
+                    x=xs, y=ys, z=zs, mode="lines",
+                    name=group_name,
+                    line=dict(color="#94a3b8", width=2, dash="dash"),
+                    hoverinfo="text",
+                    hovertext=[
+                        f"<b>Nozzle Travel Move</b> (Layer {layer.index})<br>"
+                        f"Pos: ({x:.1f}, {y:.1f}, {z:.1f}) mm"
+                        for x, y in zip(xs, ys)
+                    ],
+                    showlegend=show_in_legend,
+                ))
+
+    bbox    = stage3.coordinate_frame.page_bbox_world_mm
+    x0, y0, x1, y1 = bbox
+    range_x = max(100.0, x1 - x0)
+    range_y = max(100.0, y1 - y0)
+    max_z   = max(100.0, layers[-1].z_mm if layers else 100.0)
+    aspect_x = 1.0
+    aspect_y = range_y / range_x
+    aspect_z = max(0.3, min(0.8, (max_z / range_x) * 3.0))
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(15, 23, 42, 0.95)",
+        plot_bgcolor="rgba(15, 23, 42, 0.95)",
+        margin=dict(l=10, r=10, b=10, t=30),
+        scene=dict(
+            xaxis=dict(title="X (mm)", gridcolor="rgba(148,163,184,0.2)", backgroundcolor="rgba(11,15,25,0.95)", tickfont=dict(color="#94a3b8")),
+            yaxis=dict(title="Y (mm)", gridcolor="rgba(148,163,184,0.2)", backgroundcolor="rgba(11,15,25,0.95)", tickfont=dict(color="#94a3b8")),
+            zaxis=dict(title="Z (mm)", gridcolor="rgba(148,163,184,0.2)", backgroundcolor="rgba(11,15,25,0.95)", tickfont=dict(color="#94a3b8")),
+            aspectmode="manual",
+            aspectratio=dict(x=aspect_x, y=aspect_y, z=aspect_z),
+            camera=dict(eye=dict(x=1.4, y=-1.4, z=1.0)),
+        ),
+        legend=dict(
+            font=dict(color="#f8fafc", size=11),
+            yanchor="top", y=0.98, xanchor="left", x=0.02,
+            bgcolor="rgba(15,23,42,0.9)",
+            bordercolor="rgba(56,189,248,0.4)", borderwidth=1,
+        ),
+        height=620,
+    )
+    return fig
+
+
+def build_layer_2d_fig(layer: Layer, layer_idx: int, bbox: tuple, show_travel: bool = True) -> go.Figure:
+    fig = go.Figure()
+    colors = ["#38bdf8", "#f43f5e", "#10b981", "#f59e0b", "#a855f7", "#ec4899", "#14b8a6", "#fb923c"]
+    legend_added = set()
+
+    for tr in layer.traces:
+        pts = tr.points
+        if len(pts) < 2:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+
+        if tr.kind == "print":
+            c_idx = (tr.trail_id or 0) % len(colors)
+            color = colors[c_idx]
+            label = f"Trail T{tr.trail_id} ({'Closed' if tr.is_closed else 'Open'})"
+            show_in_legend = label not in legend_added
+            if show_in_legend:
+                legend_added.add(label)
+
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="lines+markers",
+                name=label,
+                line=dict(color=color, width=3.5),
+                marker=dict(size=4, color=color),
+                hoverinfo="text",
+                hovertext=[
+                    f"<b>Layer #{layer_idx}</b> (Z={layer.z_mm:.1f} mm)<br>"
+                    f"Trail T{tr.trail_id} | Length: {tr.length_mm/1000.0:.2f} m<br>"
+                    f"Position: ({x:.1f}, {y:.1f}) mm"
+                    for x, y in zip(xs, ys)
+                ],
+                showlegend=show_in_legend,
+            ))
+            # Highlight nozzle start point
+            fig.add_trace(go.Scatter(
+                x=[xs[0]], y=[ys[0]], mode="markers",
+                marker=dict(size=10, color=color, symbol="circle", line=dict(color="#ffffff", width=2)),
+                name=f"Start T{tr.trail_id}",
+                hoverinfo="text",
+                hovertext=f"<b>Nozzle Start Position</b><br>Trail T{tr.trail_id} at ({xs[0]:.1f}, {ys[0]:.1f}) mm",
+                showlegend=False,
+            ))
+        elif show_travel:
+            show_in_legend = "Nozzle Travel Move" not in legend_added
+            if show_in_legend:
+                legend_added.add("Nozzle Travel Move")
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="lines",
+                name="Nozzle Travel Move",
+                line=dict(color="#64748b", width=1.5, dash="dot"),
+                hoverinfo="text",
+                hovertext=[
+                    f"<b>Dry Travel Move</b> (Layer #{layer_idx})<br>"
+                    f"Position: ({x:.1f}, {y:.1f}) mm"
+                    for x, y in zip(xs, ys)
+                ],
+                showlegend=show_in_legend,
+            ))
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(15,23,42,0.95)",
+        plot_bgcolor="rgba(11,15,25,0.95)",
+        title=dict(
+            text=f"📐 Interactive 2D Floor Plan Toolpath — Layer #{layer_idx} (Z = {layer.z_mm:.1f} mm) | {layer.n_print_traces} Nozzle Trails",
+            font=dict(color="#f8fafc", size=14)
+        ),
+        xaxis=dict(
+            title=dict(text="X Coordinate (mm)", font=dict(color="#94a3b8", size=12)),
+            scaleanchor="y", scaleratio=1,
+            gridcolor="rgba(148,163,184,0.15)",
+            zerolinecolor="rgba(148,163,184,0.3)",
+            tickfont=dict(color="#94a3b8", size=11)
+        ),
+        yaxis=dict(
+            title=dict(text="Y Coordinate (mm)", font=dict(color="#94a3b8", size=12)),
+            gridcolor="rgba(148,163,184,0.15)",
+            zerolinecolor="rgba(148,163,184,0.3)",
+            tickfont=dict(color="#94a3b8", size=11)
+        ),
+        legend=dict(
+            font=dict(color="#f8fafc", size=11),
+            bgcolor="rgba(15,23,42,0.9)",
+            bordercolor="rgba(56,189,248,0.4)",
+            borderwidth=1,
+            x=0.01, y=0.99,
+        ),
+        margin=dict(l=50, r=40, b=50, t=60),
+        height=620,
+    )
+    return fig
+
+
+def build_3d_nozzle_anim(stage3: Stage3Output, layer_idx: int = 0, bbox=(0,0,10000,10000)) -> go.Figure:
+    if not stage3.layers or layer_idx >= len(stage3.layers):
+        return go.Figure()
+    layer = stage3.layers[layer_idx]
+    z = layer.z_mm
+    path_x, path_y, path_z = [], [], []
+    for tr in layer.traces:
+        for p in tr.points:
+            path_x.append(p[0]); path_y.append(p[1]); path_z.append(z)
+    if not path_x:
+        return go.Figure()
+    x0, y0, x1, y1 = bbox
+    aspect_y = max(100.0, y1-y0) / max(100.0, x1-x0)
+    fig = go.Figure(
+        data=[
+            go.Scatter3d(x=[path_x[0]], y=[path_y[0]], z=[path_z[0]], mode="lines", line=dict(color="#38bdf8", width=10), name="Printed Concrete Bead"),
+            go.Scatter3d(x=[path_x[0]], y=[path_y[0]], z=[path_z[0]+50], mode="markers", marker=dict(color="#f59e0b", size=12, symbol="diamond"), name="3D Printer Nozzle Head")
+        ],
+        layout=go.Layout(
+            template="plotly_dark",
+            paper_bgcolor="rgba(15,23,42,0.95)", plot_bgcolor="rgba(11,15,25,0.95)",
+            scene=dict(
+                xaxis=dict(title="X (mm)", gridcolor="rgba(148,163,184,0.2)", tickfont=dict(color="#94a3b8")),
+                yaxis=dict(title="Y (mm)", gridcolor="rgba(148,163,184,0.2)", tickfont=dict(color="#94a3b8")),
+                zaxis=dict(title="Z (mm)", range=[z-20, z+200], gridcolor="rgba(148,163,184,0.2)", tickfont=dict(color="#94a3b8")),
+                aspectmode="manual", aspectratio=dict(x=1.0, y=aspect_y, z=0.4),
+                camera=dict(eye=dict(x=1.3, y=-1.3, z=0.8))
+            ),
+            updatemenus=[dict(
+                type="buttons", showactive=False,
+                buttons=[
+                    dict(label="Play", method="animate", args=[None, dict(frame=dict(duration=60, redraw=True), fromcurrent=True)]),
+                    dict(label="Pause", method="animate", args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate")])
+                ],
+                x=0.02, y=1.05, bgcolor="rgba(15,23,42,0.9)", font=dict(color="#38bdf8", size=12)
+            )],
+            legend=dict(font=dict(color="#f8fafc", size=11), bgcolor="rgba(15,23,42,0.9)", bordercolor="rgba(56,189,248,0.4)", borderwidth=1, x=0.75, y=0.95),
+            margin=dict(l=10, r=10, b=10, t=40), height=580
+        )
+    )
+    step_size = max(1, len(path_x) // 40)
+    indices   = list(range(0, len(path_x), step_size))
+    if indices[-1] != len(path_x) - 1:
+        indices.append(len(path_x) - 1)
+    fig.frames = [go.Frame(data=[
+        go.Scatter3d(x=path_x[:i+1], y=path_y[:i+1], z=path_z[:i+1], mode="lines", line=dict(color="#38bdf8", width=10)),
+        go.Scatter3d(x=[path_x[i]], y=[path_y[i]], z=[path_z[i]+50], mode="markers", marker=dict(color="#f59e0b", size=12, symbol="diamond"))
+    ], name=f"f{i}") for i in indices]
+    return fig
+
+
+def calc_material_metrics(
+    stage3: Stage3Output,
+    bead_width_mm: float,
+    layer_height_mm: float,
+    print_speed_mm_s: float,
+    density_kg_m3: float = 2300.0,
+) -> dict:
+    meta              = stage3.meta
+    total_print_m     = meta.get("total_print_length_m", 0.0)
+    total_travel_m    = meta.get("total_travel_length_m", 0.0)
+    total_volume_m3   = total_print_m * (bead_width_mm/1000.0) * (layer_height_mm/1000.0)
+    total_mass_kg     = total_volume_m3 * density_kg_m3
+    total_mass_tonnes = total_mass_kg / 1000.0
+    print_time_sec    = (total_print_m * 1000.0) / max(1.0, print_speed_mm_s)
+    travel_time_sec   = (total_travel_m * 1000.0) / (print_speed_mm_s * 1.5)
+    total_time_sec    = print_time_sec + travel_time_sec
+    minutes = int(total_time_sec // 60)
+    seconds = int(total_time_sec  % 60)
+    time_str = f"{minutes}m {seconds}s" if minutes < 60 else f"{minutes//60}h {minutes%60}m"
+    total_m  = total_print_m + total_travel_m
+    efficiency_pct = (total_print_m / total_m * 100.0) if total_m > 0 else 100.0
+    return {
+        "total_print_m":   total_print_m,
+        "total_travel_m":  total_travel_m,
+        "volume_m3":       round(total_volume_m3, 3),
+        "mass_tonnes":     round(total_mass_tonnes, 3),
+        "mass_kg":         round(total_mass_kg, 1),
+        "print_time_sec":  round(print_time_sec, 1),
+        "time_str":        time_str,
+        "efficiency_pct":  round(efficiency_pct, 1),
+    }
