@@ -177,7 +177,10 @@ class Opening:
                 return PrintAction.PAUSE_LINTEL
             return PrintAction.SPLIT_PIERS
         if self.z_void_top_mm < z < self.z_resume_mm:
-            return PrintAction.SKIP
+            # Lintel zone: lintel spans the opening XY, so the wall piers on
+            # either side still need to be printed.  Split at the opening edge,
+            # retract across the lintel span, resume on the far pier (Option B).
+            return PrintAction.SPLIT_PIERS
         return PrintAction.FULL_WALL
 
     def summary(self) -> str:
@@ -1119,20 +1122,8 @@ def synthesise_gcode_with_openings(
                     actions[op.opening_id] == PrintAction.SPLIT_PIERS
                     for op in openings
                 )
-                needs_skip = any(
-                    actions[op.opening_id] == PrintAction.SKIP
-                    and _point_in_opening_xy_od(
-                        sum(p[0] for p in pts) / len(pts),
-                        sum(p[1] for p in pts) / len(pts),
-                        op,
-                    )
-                    for op in openings
-                )
-
-                if needs_skip:
-                    lines.append("; SKIP trace — inside lintel zone of opening (retract/resume, Option B)")
-                    continue
-
+                # (SKIP action no longer used — lintel zone uses SPLIT_PIERS,
+                #  so wall piers on both sides of the lintel are always printed)
                 sub_runs = _clip_trace_for_openings(pts, openings, z_mm) if needs_split else [pts]
 
                 for run in sub_runs:
