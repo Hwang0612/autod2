@@ -1091,8 +1091,28 @@ def synthesise_gcode_with_openings(
                         lines.append(f"G1 X{p[0]:.3f} Y{p[1]:.3f} Z{z_mm:.3f} E{e2:.4f} F{ps * 60:.0f}")
                         sx, sy = p
                 elif tr.kind == "travel" and include_travel and len(pts) >= 2:
-                    ex, ey = pts[-1]
-                    lines.append(f"G0 X{ex:.3f} Y{ey:.3f} Z{z_mm:.3f} F{ts * 60:.0f}")
+                    # In File 2 (above lintel) the wall closes over every opening.
+                    # A travel that crosses an opening XY footprint must become G1
+                    # so the former door/window gap is printed as solid wall.
+                    mid_x = (pts[0][0] + pts[-1][0]) / 2
+                    mid_y = (pts[0][1] + pts[-1][1]) / 2
+                    is_gap = any(
+                        _point_in_opening_xy_od(mid_x, mid_y, op) for op in openings
+                    )
+                    if is_gap:
+                        # Bridge the gap with extrusion
+                        sx2, sy2 = pts[0]
+                        for p in pts[1:]:
+                            seg = math.hypot(p[0] - sx2, p[1] - sy2)
+                            e2 += seg * pv
+                            lines.append(
+                                f"G1 X{p[0]:.3f} Y{p[1]:.3f} Z{z_mm:.3f}"
+                                f" E{e2:.4f} F{ps * 60:.0f}"
+                            )
+                            sx2, sy2 = p
+                    else:
+                        ex, ey = pts[-1]
+                        lines.append(f"G0 X{ex:.3f} Y{ey:.3f} Z{z_mm:.3f} F{ts * 60:.0f}")
             lines.append("")
             continue
 
@@ -1143,8 +1163,28 @@ def synthesise_gcode_with_openings(
                         sx, sy = p
 
             elif tr.kind == "travel" and include_travel and len(pts) >= 2:
-                ex, ey = pts[-1]
-                lines.append(f"G0 X{ex:.3f} Y{ey:.3f} Z{z_mm:.3f} F{ts * 60:.0f}")
+                # If a travel passes through an opening that is FULL_WALL at this Z
+                # (e.g. below window sill), convert to G1 to fill the gap.
+                mid_x = (pts[0][0] + pts[-1][0]) / 2
+                mid_y = (pts[0][1] + pts[-1][1]) / 2
+                full_wall_gap = any(
+                    actions.get(op.opening_id) == PrintAction.FULL_WALL
+                    and _point_in_opening_xy_od(mid_x, mid_y, op)
+                    for op in openings
+                )
+                if full_wall_gap:
+                    sx1, sy1 = pts[0]
+                    for p in pts[1:]:
+                        seg = math.hypot(p[0] - sx1, p[1] - sy1)
+                        e1 += seg * pv
+                        lines.append(
+                            f"G1 X{p[0]:.3f} Y{p[1]:.3f} Z{z_mm:.3f}"
+                            f" E{e1:.4f} F{ps * 60:.0f}"
+                        )
+                        sx1, sy1 = p
+                else:
+                    ex, ey = pts[-1]
+                    lines.append(f"G0 X{ex:.3f} Y{ey:.3f} Z{z_mm:.3f} F{ts * 60:.0f}")
 
         lines.append("")
 
